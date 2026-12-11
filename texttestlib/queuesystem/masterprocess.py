@@ -1020,6 +1020,7 @@ class SlaveRequestHandler(StreamRequestHandler):
             # This only occurs on a mac, and doesn't affect functionality.
             pass
         if state.isComplete():
+            self.server.traceCompletion(doneRerun)
             self.sendReuseResponse(test, state, tryReuse, doneRerun)
         else:
             QueueSystemServer.instance.setRemoteProcessId(test, pid)
@@ -1039,6 +1040,13 @@ class SlaveServerResponder(plugins.Responder, ThreadingTCPServer):
         self.filePushProcesses = {}
         self.diag = logging.getLogger("Slave Server")
         self.terminate = False
+        self.perfTrace = plugins.PerformanceTrace.create("tcp")
+        if self.perfTrace:
+            self.perfLock = Lock()
+            self.perfCounters = dict(requests_accepted=0, requests_finished=0,
+                                     active_requests=0, peak_active_requests=0,
+                                     completion_messages=0, rerun_messages=0,
+                                     sum_request_s=0.0, max_request_s=0.0)
         self.totalReruns = 0
         self.maxReruns = max(filter(lambda x: x is not None,
                                     (app.getBatchConfigValue("queue_system_max_reruns") for app in allApps)))
@@ -1057,6 +1065,47 @@ class SlaveServerResponder(plugins.Responder, ThreadingTCPServer):
         self.diag.info("Starting slave server at " + serverAddress)
         # Tell the submission code where we are
         QueueSystemServer.instance.setSlaveServerAddress(serverAddress)
+
+    def process_request(self, request, client_address):
+        if not self.perfTrace:
+            return super().process_request(request, client_address)
+        with self.perfLock:
+            c = self.perfCounters
+            c["requests_accepted"] += 1
+            c["active_requests"] += 1
+            c["peak_active_requests"] = max(c["peak_active_requests"], c["active_requests"])
+            self.perfTrace.write(c)
+        try:
+            return super().process_request(request, client_address)
+        except BaseException:
+            with self.perfLock:
+                c["active_requests"] -= 1
+            raise
+
+    def process_request_thread(self, request, client_address):
+        if not self.perfTrace:
+            return super().process_request_thread(request, client_address)
+        started = time.monotonic()
+        try:
+            return super().process_request_thread(request, client_address)
+        finally:
+            duration = time.monotonic() - started
+            with self.perfLock:
+                c = self.perfCounters
+                c["requests_finished"] += 1
+                c["active_requests"] -= 1
+                c["sum_request_s"] += duration
+                c["max_request_s"] = max(c["max_request_s"], duration)
+                self.perfTrace.write(c, force=self.terminate and not c["active_requests"])
+
+    def traceCompletion(self, doneRerun):
+        if self.perfTrace:
+            with self.perfLock:
+                c = self.perfCounters
+                c["completion_messages"] += 1
+                if doneRerun:
+                    c["rerun_messages"] += 1
+                self.perfTrace.write(c)
 
     def handlerClass(self):
         return SlaveRequestHandler

@@ -8,7 +8,7 @@ from . import guiutils
 import os
 import logging
 from texttestlib import plugins
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from copy import copy
 
 #
@@ -101,14 +101,18 @@ class ProgressBarGUI(guiutils.SubGUI):
         self.addedCount = 0
         self.nofCompletedTests = 0
         self.widget = None
+        self.progressUpdateSource = None
+        self.lastProgressCounts = None
 
     def shouldShow(self):
         return self.dynamic
 
     def createView(self):
         self.widget = Gtk.ProgressBar()
+        self.lastProgressCounts = None
         self.widget.set_show_text(True)
-        self.resetBar()
+        self.widget.connect("destroy", self.progressDestroyed)
+        self.resetBar(force=True)
         self.widget.show()
         return self.widget
 
@@ -124,12 +128,12 @@ class ProgressBarGUI(guiutils.SubGUI):
         # Can be wrong in case versions are defined by testsuite files.
         if self.totalNofTests != self.addedCount:
             self.totalNofTests = self.addedCount
-            self.resetBar()
+        self.resetBar(force=True)
 
     def notifyLifecycleChange(self, test, dummyState, changeDesc):
         if changeDesc == "complete" and test.classId() == "test-case":
             self.nofCompletedTests += 1
-            self.resetBar()
+            self.resetBar(force=self.nofCompletedTests >= self.totalNofTests)
 
     def computeFraction(self):
         if self.totalNofTests > 0:
@@ -137,10 +141,34 @@ class ProgressBarGUI(guiutils.SubGUI):
         else:
             return 0  # No tests yet, haven't read them in
 
-    def resetBar(self):
+    def resetBar(self, force=False):
         if self.widget:
+            if force:
+                self.cancelProgressUpdate()
+                self.updateProgressBar()
+            elif self.progressUpdateSource is None:
+                self.progressUpdateSource = GObject.timeout_add(50, self.updateProgressBar)
+
+    def updateProgressBar(self):
+        self.progressUpdateSource = None
+        counts = (self.nofCompletedTests, self.totalNofTests)
+        if self.widget and counts != self.lastProgressCounts:
             self.widget.set_text(self.getFractionMessage())
             self.widget.set_fraction(self.computeFraction())
+            self.lastProgressCounts = counts
+        return False
+
+    def cancelProgressUpdate(self):
+        if self.progressUpdateSource is not None:
+            GObject.source_remove(self.progressUpdateSource)
+            self.progressUpdateSource = None
+
+    def progressDestroyed(self, *args):
+        self.cancelProgressUpdate()
+        self.widget = None
+
+    def notifyAllComplete(self, *args):
+        self.resetBar(force=True)
 
     def getFractionMessage(self):
         if self.nofCompletedTests >= self.totalNofTests:
@@ -170,10 +198,66 @@ class ClassificationTree(OrderedDict):
 # pending/running/completed tests
 
 
+class StatusTests:
+    """Insertion-ordered collection with O(1) average membership/removal.
+
+    Keep list semantics, including repeated occurrences of a test and removal
+    of the first occurrence. Most tests occur once, so allocate a deque only
+    for duplicates. The GTK PYOBJECT column stores this object directly.
+    """
+    def __init__(self, tests=()):
+        self.entries = {}
+        self.positions = {}
+        self.nextPosition = 0
+        for test in tests:
+            self.append(test)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __iter__(self):
+        return iter(self.entries.values())
+
+    def __contains__(self, test):
+        return test in self.positions
+
+    def append(self, test):
+        position = self.nextPosition
+        self.nextPosition += 1
+        self.entries[position] = test
+        old = self.positions.get(test)
+        if old is None:
+            self.positions[test] = position
+        elif isinstance(old, deque):
+            old.append(position)
+        else:
+            self.positions[test] = deque((old, position))
+
+    def remove(self, test):
+        old = self.positions.get(test)
+        if old is None:
+            raise ValueError("test not in status collection")
+        if isinstance(old, deque):
+            position = old.popleft()
+            if len(old) == 1:
+                self.positions[test] = old[0]
+        else:
+            position = old
+            del self.positions[test]
+        del self.entries[position]
+
+
 class TestProgressMonitor(guiutils.SubGUI):
     def __init__(self, dynamic, testCount):
         guiutils.SubGUI.__init__(self)
         self.classifications = {}  # map from test to list of iterators where it exists
+        # Status nodes are never removed. All parent iterators used for
+        # classification come from this index, not transient GTK paths.
+        self.categoryIters = {}
+        # Counts must remain exact even while the visual columns lag behind.
+        self.categoryCounts = {}
+        self.pendingStatusUpdates = {}
+        self.statusUpdateSource = None
 
         # Each row has 'type', 'number', 'show', 'tests'
         self.treeModel = Gtk.TreeStore(GObject.TYPE_STRING, GObject.TYPE_INT, GObject.TYPE_BOOLEAN,
@@ -248,11 +332,12 @@ class TestProgressMonitor(guiutils.SubGUI):
         # Fix the not started count in case the initial guess was wrong
         if self.testCount > 0:
             self.diag.info("Reading complete, updating not-started count to actual answer")
-            iter = self.treeModel.get_iter_first()
+            # Use the canonical iterator, not a transient copy returned by GTK.
+            iter = self.findIter("Not started", None)
             actualTestCount = len(self.treeModel.get_value(iter, 5))
-            measuredTestCount = self.treeModel.get_value(iter, 1)
-            if actualTestCount != measuredTestCount:
-                self.treeModel.set_value(iter, 1, actualTestCount)
+            if actualTestCount != self.categoryCounts[id(iter)]:
+                self.setCategoryCount(iter, actualTestCount)
+        self.flushStatusUpdates()
 
     def selectionChanged(self, selection):
         if hasattr(selection, "unseen_changes"):
@@ -261,10 +346,12 @@ class TestProgressMonitor(guiutils.SubGUI):
         # For each selected row, select the corresponding rows in the test treeview
         # and the corresponding files in the test fileview
         tests, fileStems = [], []
+        seen = set()
 
         def addSelected(treemodel, dummyPath, iter, *args):
             for test in treemodel.get_value(iter, 5):
-                if test not in tests:
+                if test not in seen:
+                    seen.add(test)
                     tests.append(test)
             fileStem = treemodel.get_value(iter, 6)
             if fileStem:
@@ -458,14 +545,16 @@ class TestProgressMonitor(guiutils.SubGUI):
     def removeFromIter(self, iter, test):
         allTests = self.treeModel.get_value(iter, 5)
         if test in allTests:
-            testCount = self.treeModel.get_value(iter, 1)
-            self.treeModel.set_value(iter, 1, testCount - 1)
-            if testCount == 1:
-                self.treeModel.set_value(iter, 3, None)
-                self.treeModel.set_value(iter, 4, "")
+            testCount = self.categoryCounts[id(iter)]
             allTests.remove(test)
-            self.diag.info("Removing test " + repr(test) + " from node " + self.treeModel.get_value(iter, 0))
-            self.treeModel.set_value(iter, 5, allTests)
+            self.setCategoryCount(iter, testCount - 1)
+            if testCount == 1:
+                self.queueStatusUpdate(iter, {3: None, 4: ""})
+            if self.diag.isEnabledFor(logging.INFO):
+                self.diag.info("Removing test %r from node %s", test, self.treeModel.get_value(iter, 0))
+            # Column 5 already references the mutated StatusTests object.
+            # Preserve the row-change notification, but emit it with the visual update.
+            self.queueStatusUpdate(iter, {5: allTests})
 
     def removeFromDiffStore(self, test):
         for _, fileInfo, ungrouped in list(self.diffStore.values()):
@@ -556,17 +645,53 @@ class TestProgressMonitor(guiutils.SubGUI):
 
     def insertTestAtIter(self, iter, test, colour, incrementCount):
         allTests = self.treeModel.get_value(iter, 5)
-        testCount = self.treeModel.get_value(iter, 1)
-        if testCount == 0:
-            self.treeModel.set_value(iter, 3, colour)
-            self.treeModel.set_value(iter, 4, "bold")
-        if incrementCount:
-            self.treeModel.set_value(iter, 1, testCount + 1)
+        testCount = self.categoryCounts[id(iter)]
         allTests.append(test)
+        if testCount == 0:
+            self.queueStatusUpdate(iter, {3: colour, 4: "bold"})
+        if incrementCount:
+            self.setCategoryCount(iter, testCount + 1)
 
-    def addNewIter(self, classifier, parentIter, colour, visibility, testCount, tests=[], fileStem=None):
-        modelAttributes = [classifier, testCount, visibility, colour, "bold", tests, fileStem]
+    def setCategoryCount(self, iter, count):
+        self.categoryCounts[id(iter)] = count
+        self.queueStatusUpdate(iter, {1: count})
+
+    def queueStatusUpdate(self, iter, values):
+        # Only display columns and a row-change notification are deferred.
+        # Visibility and membership remain available immediately to selections.
+        _, pending = self.pendingStatusUpdates.setdefault(id(iter), (iter, {}))
+        pending.update(values)
+        if self.statusUpdateSource is None:
+            self.statusUpdateSource = GObject.timeout_add(50, self.updateStatusRows)
+
+    def updateStatusRows(self):
+        self.statusUpdateSource = None
+        updates, self.pendingStatusUpdates = self.pendingStatusUpdates, {}
+        for iter, values in updates.values():
+            # One Gtk.TreeStore row update for all the changed columns.
+            self.treeModel.set(iter, list(values), list(values.values()))
+        return False
+
+    def cancelStatusUpdate(self):
+        if self.statusUpdateSource is not None:
+            GObject.source_remove(self.statusUpdateSource)
+            self.statusUpdateSource = None
+
+    def flushStatusUpdates(self):
+        self.cancelStatusUpdate()
+        self.updateStatusRows()
+
+    def notifyAllComplete(self, *args):
+        self.flushStatusUpdates()
+
+    def notifyActionStop(self, *args):
+        self.flushStatusUpdates()
+
+    def addNewIter(self, classifier, parentIter, colour, visibility, testCount, tests=(), fileStem=None):
+        modelAttributes = [classifier, testCount, visibility, colour, "bold", StatusTests(tests), fileStem]
         newIter = self.insertIntoModel(parentIter, modelAttributes)
+        self.categoryIters[id(parentIter), classifier] = newIter
+        self.categoryCounts[id(newIter)] = testCount
         if parentIter:
             self.treeView.expand_row(self.treeModel.get_path(parentIter), open_all=0)
         return newIter
@@ -590,7 +715,7 @@ class TestProgressMonitor(guiutils.SubGUI):
                 iter = self.treeModel.iter_next(iter)
 
     def findIter(self, classifier, startIter):
-        return self.findChildIter(startIter, lambda name: name == classifier)
+        return self.categoryIters.get((id(startIter), classifier))
 
     def notifyLifecycleChange(self, test, state, changeDesc):
         self.removeFromModel(test)

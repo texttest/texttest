@@ -6,6 +6,8 @@ import string
 import shutil
 import socket
 import time
+import json
+import atexit
 import re
 import stat
 import shlex
@@ -19,6 +21,8 @@ from glob import glob
 from datetime import datetime
 from pickle import Unpickler
 import codecs
+import io
+from copy import deepcopy
 import locale
 import importlib.resources
 
@@ -565,6 +569,36 @@ def addCategory(name, briefDesc, longDesc=""):
 # Observer mechanism shouldn't allow for conflicting notifications. Use main thread at all times
 
 
+class PerformanceTrace:
+    """Opt-in, per-process, cumulative diagnostics; never change run results."""
+    def __init__(self, prefix, kind):
+        self.path = prefix + "." + str(os.getpid()) + "." + kind + ".jsonl"
+        self.kind = kind
+        self.start = time.monotonic()
+        self.last = self.start
+        self.failed = False
+
+    @classmethod
+    def create(cls, kind):
+        prefix = os.getenv("TEXTTEST_PERF_TRACE")
+        return cls(prefix, kind) if prefix else None
+
+    def write(self, counters, force=False):
+        # Called under the owning object's lock (only when tracing enabled).
+        now = time.monotonic()
+        if self.failed or (not force and now - self.last < 1.0):
+            return
+        self.last = now
+        record = dict(counters, kind=self.kind, elapsed_s=round(now - self.start, 3),
+                      monotonic_s=round(now, 6), pid=os.getpid())
+        try:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+        except OSError as e:
+            self.failed = True
+            sys.stderr.write("WARNING: cannot write TextTest performance trace: " + str(e) + "\n")
+
+
 class ThreadedNotificationHandler:
     def __init__(self):
         self.workQueue = Queue()
@@ -573,38 +607,127 @@ class ThreadedNotificationHandler:
         self.allowedEvents = []
         self.idleHandler = None
         self.source = None
+        self.pollGeneration = 0
+        self.batchSize = 1
+        self.batchTime = 0.01
+        self.perfTrace = PerformanceTrace.create("gui")
+        if self.perfTrace:
+            self.perfCounters = dict(enqueued=0, dequeued=0, dispatched=0, dropped=0,
+                                     pending=0, peak_pending=0, complete_enqueued=0,
+                                     complete_dispatched=0, complete_dropped=0,
+                                     max_queue_wait_s=0.0, sum_queue_wait_s=0.0,
+                                     max_dispatch_s=0.0, sum_dispatch_s=0.0,
+                                     poll_callbacks=0, max_batch_size=0)
+            atexit.register(self.finishPerfTrace)
+
+    def finishPerfTrace(self):
+        # Do not create files in worker processes which never queue GUI events.
+        if self.perfTrace and self.perfCounters["enqueued"]:
+            with self.mutex:
+                self.perfTrace.write(self.perfCounters, force=True)
 
     def blockEventsExcept(self, allowedEvents):
         with self.mutex:
             self.allowedEvents = allowedEvents
 
-    def enablePoll(self, idleHandleMethod, **kwargs):
+    def enablePoll(self, idleHandleMethod, batchSize=1, batchTime=0.01, **kwargs):
         with self.mutex:
             self.active = True
+            self.batchSize = max(1, batchSize)
+            self.batchTime = batchTime
             self.idleHandler = lambda : idleHandleMethod(self.pollQueue, **kwargs)
+            # Events may have arrived while polling was disabled.
+            if self.source is None and not self.workQueue.empty():
+                self.source = self.idleHandler()
 
     def disablePoll(self, idleHandleRemover):
         with self.mutex:
+            self.pollGeneration += 1
             if self.source is not None:
                 idleHandleRemover(self.source)
                 self.source = None
             self.idleHandler = None
 
     def pollQueue(self):
+        # Only GTK opts into batching. Other callers retain the one-event API.
         with self.mutex:
+            generation = self.pollGeneration
+            batchSize = self.batchSize
+            batchTime = self.batchTime
+            if self.perfTrace:
+                self.perfCounters["poll_callbacks"] += 1
+        deadline = time.monotonic() + batchTime if batchSize > 1 else None
+        processed = 0
+        keepPolling = True
+        try:
+            for _ in range(batchSize):
+                result = self.dispatchOneNotification(generation)
+                if not result:
+                    keepPolling = False
+                    break
+                processed += 1
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+        finally:
+            if self.perfTrace:
+                with self.mutex:
+                    c = self.perfCounters
+                    c["max_batch_size"] = max(c["max_batch_size"], processed)
+        # An observer can disable/re-enable polling inside a callback. Never
+        # consume the new source's work or clear its ID from the old callback.
+        with self.mutex:
+            return keepPolling and generation == self.pollGeneration
+
+    def dispatchOneNotification(self, generation):
+        with self.mutex:
+            if generation != self.pollGeneration:
+                return False
             try:
-                observable, args, kwargs = self.workQueue.get_nowait()
-                if len(self.allowedEvents) == 0 or args[0] in self.allowedEvents:
-                    observable.diagnoseObs("From work queue", *args, **kwargs)
-                    observable.performNotify(*args, **kwargs)
+                observable, args, kwargs, enqueuedAt = self.workQueue.get_nowait()
             except Empty:
                 self.source = None
+                if self.perfTrace:
+                    self.perfTrace.write(self.perfCounters)
                 return False
-            return True
+            allowed = not self.allowedEvents or args[0] in self.allowedEvents
+            if self.perfTrace:
+                started = time.monotonic()
+                wait = started - enqueuedAt
+                c = self.perfCounters
+                c["dequeued"] += 1
+                c["pending"] -= 1
+                c["max_queue_wait_s"] = max(c["max_queue_wait_s"], wait)
+                c["sum_queue_wait_s"] += wait
+        # Only the GUI thread dispatches the queue. Do not block producers
+        # while executing arbitrary observer code (including GTK calls).
+        if allowed:
+            observable.diagnoseObs("From work queue", *args, **kwargs)
+            observable.performNotify(*args, **kwargs)
+        if self.perfTrace:
+            duration = time.monotonic() - started
+            with self.mutex:
+                c = self.perfCounters
+                c["dispatched" if allowed else "dropped"] += 1
+                if args[0] == "Complete":
+                    c["complete_dispatched" if allowed else "complete_dropped"] += 1
+                if allowed:
+                    c["max_dispatch_s"] = max(c["max_dispatch_s"], duration)
+                    c["sum_dispatch_s"] += duration
+                self.perfTrace.write(c, force=args[0] == "AllComplete")
+        return True
 
     def transfer(self, observable, *args, **kwargs):
         with self.mutex:
-            self.workQueue.put((observable, args, kwargs))
+            enqueuedAt = time.monotonic() if self.perfTrace else None
+            self.workQueue.put((observable, args, kwargs, enqueuedAt))
+            if self.perfTrace:
+                c = self.perfCounters
+                c["enqueued"] += 1
+                c["pending"] += 1
+                c["peak_pending"] = max(c["peak_pending"], c["pending"])
+                if args[0] == "Complete":
+                    c["complete_enqueued"] += 1
+                self.perfTrace.write(c)
             if self.active and self.source is None and self.idleHandler is not None:
                 self.source = self.idleHandler()
 
@@ -618,7 +741,7 @@ class Observable:
     def diagnoseObs(klass, message, *args, **kwargs):
         if not klass.obsDiag:
             klass.obsDiag = logging.getLogger("Observable")
-        klass.obsDiag.info(message + " " + str(klass) + " " + repr(args) + repr(kwargs))
+        klass.obsDiag.info("%s %s %r%r", message, klass, args, kwargs)
 
     def __init__(self, passSelf=False):
         self.observers = []
@@ -662,7 +785,8 @@ class Observable:
         lastObserver = None
         for observer in self.observers:
             if hasattr(observer, methodName):
-                self.diagnoseObs("Notify observer " + name + " " + str(observer.__class__))
+                if self.obsDiag is None or self.obsDiag.isEnabledFor(logging.INFO):
+                    self.diagnoseObs("Notify observer " + name + " " + str(observer.__class__))
                 answer = self.notifyObserver(observer, methodName, *args, **kwargs)
                 if answer == self.LAST_OBSERVER:
                     self.diagnoseObs("Setting as last observer", *args, **kwargs)
@@ -1197,10 +1321,11 @@ def getAggregateString(items, method):
 def readList(filename):
     try:
         items = []
-        for longline in openConfigFile(filename).readlines():
-            line = longline.strip()
-            if len(line) > 0 and not line.startswith("#"):
-                items.append(line)
+        with openConfigFile(filename) as configFile:
+            for longline in configFile:
+                line = longline.strip()
+                if len(line) > 0 and not line.startswith("#"):
+                    items.append(line)
         return items
     except IOError:
         return []  # It could be a broken link: don't bail out if so...
@@ -1212,7 +1337,9 @@ def readListWithComments(filename, filterMethod=None):
     currComment = ""
     emptyLineSymbol = "__EMPTYLINE__"
 
-    for longline in openConfigFile(filename).readlines():
+    with openConfigFile(filename) as configFile:
+        lines = configFile.readlines()
+    for longline in lines:
         line = longline.strip()
         if len(line) == 0:
             if currComment:
@@ -1290,6 +1417,10 @@ class FileEncoding:
                 start = f.read(4)
         except OSError:
             return
+        return cls.findBOMCodecFromBytes(start)
+
+    @classmethod
+    def findBOMCodecFromBytes(cls, start):
         for bom, codec in cls.byteOrderMarks:
             if start.startswith(bom):
                 return codec
@@ -1339,7 +1470,27 @@ codecs.register_error("texttest-surrogateescape-or-replace", surrogateEscapeOrRe
 def openConfigFile(filename, mode="r", errors="replace"):
     # Config files can't be governed by file_encoding, as they define it. So use the locale, unless there is a BOM
     # Use errors="surrogateescape" when reading a file to rewrite it, so its undecodable bytes are preserved
-    if "r" in mode:
+    if mode in ("r", "rt"):
+        # Detect the BOM and read the contents using the same file descriptor.
+        binaryFile = open(filename, "rb")
+        try:
+            bomCodec = FileEncoding.findBOMCodecFromBytes(binaryFile.read(4))
+            encoding = FileEncoding(bomCodec, hasBOM=True) if bomCodec else FileEncoding(getLocaleEncoding())
+            if not binaryFile.seekable():
+                # Preserve the previous two-open behaviour for non-seekable files.
+                binaryFile.close()
+                return encoding.open(filename, mode, errors=errors)
+            binaryFile.seek(0)
+            textFile = io.TextIOWrapper(binaryFile, encoding=encoding.name,
+                                        errors=errors or encoding.roundTripErrors(mode))
+            textFile.mode = mode
+            if encoding.hasBOM:
+                textFile.read(1)
+            return textFile
+        except BaseException:
+            binaryFile.close()
+            raise
+    elif "r" in mode:
         return FileEncoding.forFile(filename).open(filename, mode, errors=errors)
     else:
         # Preserve the encoding of an existing file when rewriting it
@@ -1689,6 +1840,56 @@ class MultilineTextTrigger(TextTrigger):
         self.aggregator.reset()
 
 
+# Configurations mostly contain immutable scalars and nested built-in containers.
+# Avoid deepcopy's general-purpose dispatch for these common types, but use it
+# for custom values. A single memo preserves aliases and recursive containers.
+_configAtomicTypes = frozenset((str, bytes, int, float, complex, bool, type(None)))
+
+
+def _copyConfigValue(value, memo):
+    valueType = type(value)
+    if valueType in _configAtomicTypes:
+        return value
+    valueId = id(value)
+    if valueId in memo:
+        return memo[valueId]
+    if valueType is list:
+        # Avoid a generator frame for every item, while keeping the memo
+        # populated before copying any potentially recursive values.
+        result = []
+        memo[valueId] = result
+        for item in value:
+            result.append(item if type(item) in _configAtomicTypes else _copyConfigValue(item, memo))
+    elif valueType is dict or (valueType is OrderedDict and not value.__dict__):
+        result = valueType()
+        memo[valueId] = result
+        for key, item in value.items():
+            newItem = item if type(item) in _configAtomicTypes else _copyConfigValue(item, memo)
+            newKey = key if type(key) in _configAtomicTypes else _copyConfigValue(key, memo)
+            result[newKey] = newItem
+    elif valueType is tuple:
+        # Most tuples (e.g. configuration file tracking) contain only scalars.
+        # Allocate temporary storage only when an element actually changes.
+        items = None
+        for index, item in enumerate(value):
+            if type(item) not in _configAtomicTypes:
+                newItem = _copyConfigValue(item, memo)
+                if newItem is not item:
+                    if items is None:
+                        items = list(value)
+                    items[index] = newItem
+        # A recursive tuple can have been copied while copying one of its items.
+        if valueId in memo:
+            return memo[valueId]
+        if items is None:
+            return value
+        result = tuple(items)
+        memo[valueId] = result
+    else:
+        return deepcopy(value, memo)
+    return result
+
+
 # Used for application and personal configuration files
 class MultiEntryDictionary(OrderedDict):
     warnings = []
@@ -1711,6 +1912,27 @@ class MultiEntryDictionary(OrderedDict):
         return self.__class__, (self.importKey, Callable(self.importFileFinder),
                                 self.aliases, self.allowSectionHeaders, self.fileTrackSections, items)
 
+    def copyForTest(self):
+        """Copy inherited configuration without sharing mutable built-in values.
+
+        Match the reconstruction performed by __reduce__, including the import
+        callback and a fresh file stack. Keep normal deepcopy for subclasses.
+        """
+        if type(self) is not MultiEntryDictionary:
+            return deepcopy(self)
+        result = MultiEntryDictionary()
+        memo = {id(self): result}
+        result.importKey = _copyConfigValue(self.importKey, memo)
+        result.importFileFinder = Callable(self.importFileFinder)
+        result.aliases = _copyConfigValue(self.aliases, memo)
+        result.allowSectionHeaders = _copyConfigValue(self.allowSectionHeaders, memo)
+        result.fileTrackSections = _copyConfigValue(self.fileTrackSections, memo)
+        for key, value in self.items():
+            newValue = value if type(value) in _configAtomicTypes else _copyConfigValue(value, memo)
+            newKey = key if type(key) in _configAtomicTypes else _copyConfigValue(key, memo)
+            result[newKey] = newValue
+        return result
+
     def addFileTracking(self, key):
         self.fileTrackSections[key] = {}
 
@@ -1731,7 +1953,7 @@ class MultiEntryDictionary(OrderedDict):
             self.readFromFile(filename, *args, **kwargs)
 
     def readFromFile(self, filename, *args, **kwargs):
-        self.diag.info("Reading file " + filename)
+        self.diag.info("Reading file %s", filename)
         self._currentFiles.append(filename)
         currSectionName = ""
         for line in readList(filename):
@@ -1821,11 +2043,11 @@ class MultiEntryDictionary(OrderedDict):
 
         entryExists = entryName in currDict
         if entryExists:
-            self.diag.info("Entry existed, setting " + entryName + "=" + str(entry))
+            self.diag.info("Entry existed, setting %s=%s", entryName, entry)
             self.insertEntry(entryName, entry, currDict)
         else:
             if insert or not currDict is self:
-                self.diag.info("Inserting " + entryName + "=" + repr(entry))
+                self.diag.info("Inserting %s=%r", entryName, entry)
                 currDict[entryName] = self.castEntry(entryName, entry, currDict)
             elif errorOnUnknown:
                 self.warn(f"Config entry name '{entryName}' not recognised.")
@@ -1860,7 +2082,7 @@ class MultiEntryDictionary(OrderedDict):
             if itemToRemove in currentList:
                 currentList.remove(itemToRemove)
         elif entry not in currentList:
-            self.diag.info("Get list value for " + entry + repr(currentList))
+            self.diag.info("Get list value for %s%r", entry, currentList)
             currentList.append(entry)
         return currentList
 

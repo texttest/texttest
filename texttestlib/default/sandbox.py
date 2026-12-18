@@ -573,8 +573,18 @@ class TestEnvironmentCreator:
         if not self.isRecording():
             if usecaseFile:
                 return self.copyRemoteReplayFilesIfNeeded(usecaseFile)
+            useCaseScript = self.findUseCaseScript()
+            if useCaseScript:
+                return useCaseScript
             elif "USECASE_REPLAY_SCRIPT" in os.environ and not self.useJavaRecorder():
                 return ""  # Clear our own script, if any, for further apps wanting to use StoryText
+
+    def findUseCaseScript(self):
+        # A script (e.g. usecase.py) provided as test data, rather than a StoryText usecase file
+        # It is copied to the sandbox, so point at the copy there: this also works for remote runs
+        scriptName = self.test.getConfigValue("use_case_script")
+        if scriptName and self.test.getPathName(scriptName):
+            return self.test.makeTmpFileName(scriptName, forComparison=0)
 
     def copyRemoteReplayFilesIfNeeded(self, path):
         machine, remoteTmpDir = self.test.app.getRemoteTestTmpDir(self.test)

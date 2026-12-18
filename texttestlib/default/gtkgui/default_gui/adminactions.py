@@ -950,7 +950,8 @@ class ImportFiles(guiplugins.ActionDialogGUI):
             if recordMode == "disabled":
                 namingScheme = self.currTestSelection[0].getConfigValue("filename_convention_scheme")
                 defFiles.append(self.currTestSelection[0].app.getStdinName(namingScheme))
-            else:
+            elif not self.currTestSelection[0].getConfigValue("use_case_script"):
+                # With use_case_script, the script is test data and is offered as such
                 defFiles.append("usecase")
         # We only want to create files this way that
         # (a) are not created and understood by TextTest itself ("builtin")

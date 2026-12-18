@@ -1319,6 +1319,8 @@ class Config:
         app.setConfigDefault("use_case_record_mode", "disabled",
                              "Mode for Use-case recording (GUI, console or disabled)")
         app.setConfigDefault("use_case_recorder", "", "Which Use-case recorder is being used")
+        app.setConfigDefault("use_case_script", "",
+                             "Name of test data file to replay as GUI test script, instead of a StoryText usecase file")
         app.setConfigDefault("virtual_display_machine", ["localhost"],
                              "(UNIX) List of machines to run virtual display server (Xvfb) on")
         app.setConfigDefault("virtual_display_count", 1,
@@ -1722,6 +1724,11 @@ class Config:
             app.addConfigEntry("builtin", "options" + postfix, "definition_file_stems")
             app.addConfigEntry("regenerate", "usecase" + postfix, "definition_file_stems")
             app.addConfigEntry("builtin", self.getStdinName(namingScheme) + postfix, "definition_file_stems")
+        useCaseScript = app.getConfigValue("use_case_script")
+        if useCaseScript:
+            # Scripts are written by hand: no StoryText, and nothing to record
+            if not app.getConfigValue("use_case_recorder"):
+                app.setConfigDefault("use_case_recorder", "none")
         if app.getConfigValue("use_case_record_mode") == "GUI" and \
                 app.getConfigValue("use_case_recorder") in ["", "storytext"] and \
                 not any(("usecase" in k for k in app.getConfigValue("view_program"))):
@@ -1733,6 +1740,8 @@ class Config:
                 path = path.split(sep)[0]
             if path and path not in test_data_paths:
                 app.addConfigEntry("copy_test_path_merge", path)
+        if useCaseScript and useCaseScript not in test_data_paths:
+            app.addConfigEntry("copy_test_path", useCaseScript)
         return False
 
 

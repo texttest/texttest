@@ -42,10 +42,38 @@ jobs:
         repository: texttest/capturemock
         path: capturemock
 
+    # Paired changes to TextTest and its self-tests go on branches with the same name in both repos,
+    # so that a PR here is tested against the self-test changes it needs. Look for that branch in the
+    # contributor's own selftest fork first (not for master: a fork's master may be out of date),
+    # then in texttest/selftest. Otherwise use texttest/selftest's default branch.
+    - name: Finding matching SelfTests branch
+      id: selftest
+      shell: bash
+      env:
+        BRANCH: ${{ github.head_ref || github.ref_name }}
+        OWNER: ${{ github.event.pull_request.head.repo.owner.login || github.repository_owner }}
+        GIT_TERMINAL_PROMPT: 0
+      run: |
+        candidates=texttest/selftest
+        if [ "$OWNER" != texttest ] && [ "$BRANCH" != master ]; then
+          candidates="$OWNER/selftest $candidates"
+        fi
+        for repo in $candidates; do
+          if git -c credential.helper= ls-remote --exit-code --heads "https://github.com/$repo.git" "refs/heads/$BRANCH" > /dev/null 2>&1; then
+            echo "Using branch '$BRANCH' of $repo"
+            echo "repository=$repo" >> "$GITHUB_OUTPUT"
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "No branch '$BRANCH' in $candidates, using the default branch of texttest/selftest"
+        echo "repository=texttest/selftest" >> "$GITHUB_OUTPUT"
+
     - name: Cloning SelfTests
       uses: actions/checkout@v7
       with:
-        repository: texttest/selftest
+        repository: ${{ steps.selftest.outputs.repository }}
+        ref: ${{ steps.selftest.outputs.ref }}
         path: tests/selftest
 
     - name: Configuring Python

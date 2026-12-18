@@ -9,14 +9,15 @@ import operator
 import logging
 import glob
 import functools
+from traceback import format_exception
 import fnmatch
+from bisect import bisect_left
 
 from multiprocessing import cpu_count
 from collections import OrderedDict
 from pickle import Pickler, Unpickler, UnpicklingError
 from threading import Lock
 from tempfile import mkstemp, mkdtemp
-from copy import deepcopy
 from functools import reduce, cmp_to_key
 
 helpIntro = """
@@ -40,13 +41,13 @@ class DirectoryCache:
             self.contents = []
 
     def hasStem(self, stem):
-        for fileName in self.contents:
-            if fileName.startswith(stem):
-                return True
-        return False
+        # contents is sorted by refresh(). All matching prefixes are adjacent.
+        index = bisect_left(self.contents, stem)
+        return index < len(self.contents) and self.contents[index].startswith(stem)
 
     def exists(self, fileName):
-        return fileName in self.contents
+        index = bisect_left(self.contents, fileName)
+        return index < len(self.contents) and self.contents[index] == fileName
 
     def pathName(self, fileName):
         return os.path.join(self.dir, fileName)
@@ -74,7 +75,14 @@ class DirectoryCache:
             return newCache.findVersionSets(local, predicate)
 
         versionSets = OrderedDict()
-        for fileName in self.contents:
+        # refresh() sorts contents, so all names with the same prefix are
+        # contiguous. Keep findVersionSet's exact stem/version semantics.
+        index = bisect_left(self.contents, stem)
+        while index < len(self.contents):
+            fileName = self.contents[index]
+            if not fileName.startswith(stem):
+                break
+            index += 1
             versionSet = self.findVersionSet(fileName, stem)
             if versionSet is not None and (predicate is None or predicate(versionSet)):
                 versionSets.setdefault(versionSet, []).append(self.pathName(fileName))
@@ -242,10 +250,11 @@ class Test(plugins.Observable):
     def reloadConfiguration(self):
         if self.hasLocalConfig():
             parentConfigDir = self.getParentConfigDir()
-            newConfigDir = deepcopy(parentConfigDir)
+            newConfigDir = parentConfigDir.copyForTest()
             self.app.readValues(newConfigDir, "config", [self.dircache], insert=False, errorOnUnknown=True)
             self.configDir = newConfigDir
-            self.diagnose("config file settings are: " + "\n" + repr(self.configDir))
+            if self.diag.isEnabledFor(logging.INFO):
+                self.diagnose("config file settings are: " + "\n" + repr(self.configDir))
 
     def getConfigFileDefining(self, versionApp, sectionName, key, value):
         configDir = self.configDir or self.getParentConfigDir()
@@ -285,6 +294,8 @@ class Test(plugins.Observable):
         if self.name != newName:
             origRelPath = self.getRelPath()
             self.name = newName
+            # Observers may query any descendant while handling NameChange.
+            self.invalidateRelPath()
             self.changeDirectory(self.parent.getNewDirectoryName(newName), origRelPath)
             self.updateAllRelPaths(origRelPath)
             if self.parent.autoSortOrder:
@@ -579,15 +590,21 @@ class Test(plugins.Observable):
     def getDataFileNames(self):
         return self.app.getDataFileNames(test=self)
 
+    def invalidateRelPath(self):
+        self._relPath = None
+        for test in getattr(self, "testcases", ()):
+            test.invalidateRelPath()
+
     def getRelPath(self):
-        if self.parent:
-            parentPath = self.parent.getRelPath()
-            if parentPath:
-                return os.path.join(parentPath, self.name)
+        path = getattr(self, "_relPath", None)
+        if path is None:
+            if self.parent:
+                parentPath = self.parent.getRelPath()
+                path = os.path.join(parentPath, self.name) if parentPath else self.name
             else:
-                return self.name
-        else:
-            return ""
+                path = ""
+            self._relPath = path
+        return path
 
     def getDirectory(self, temporary=False, **kw):
         return self.writeDirectory if temporary else self.dircache.dir
@@ -1330,7 +1347,10 @@ class TestSuite(Test):
 
         for testNameOrPath in self.getOrderedTestNames(list(testNames.keys()), testCaseNames):
             testName = os.path.basename(testNameOrPath)
-            dirCache = testCaches.get(testName, self.createTestCache(testNameOrPath))
+            # dict.get evaluates its default even when the cache already exists.
+            dirCache = testCaches.get(testName)
+            if dirCache is None:
+                dirCache = self.createTestCache(testNameOrPath)
             desc = testNames.get(testNameOrPath)
             self.createTestOrSuite(testName, desc, dirCache, filters, initial, guideSuite)
 
@@ -1492,30 +1512,33 @@ class ConfigurationCall:
     def __init__(self, name, app):
         self.name = name
         self.app = app
-        self.firstAttemptException = ""
         self.targetCall = getattr(app.configObject, name)
 
     def __call__(self, *args, **kwargs):
         try:
             return self.targetCall(*args, **kwargs)
         except (TypeError, AttributeError):
-            if self.firstAttemptException:
-                self.raiseException()
-            else:
-                self.firstAttemptException = plugins.getExceptionString()
-                return self(self.app, *args, **kwargs)
+            # Keep the first exception only for this invocation. Formatting
+            # the traceback is expensive and unnecessary if the retry works.
+            firstAttempt = sys.exc_info()
+            try:
+                return self.targetCall(self.app, *args, **kwargs)
+            except plugins.TextTestError:
+                raise
+            except Exception:
+                self.raiseException(firstAttempt)
         except plugins.TextTestError:
             # Just pass it through here, these are deliberate
             raise
         except Exception:
             self.raiseException()
 
-    def raiseException(self):
+    def raiseException(self, firstAttempt=None):
         message = "Exception thrown by '" + self.app.getConfigValue("config_module") + \
                   "' configuration, while requesting '" + self.name + "'"
-        if self.firstAttemptException:
+        if firstAttempt is not None:
             sys.stderr.write("Both attempts to call configuration failed, both exceptions follow :\n")
-            sys.stderr.write(self.firstAttemptException + "\n" + plugins.getExceptionString())
+            sys.stderr.write("".join(format_exception(*firstAttempt)) + "\n" + plugins.getExceptionString())
         else:
             plugins.printException()
         raise BadConfigError(message)

@@ -76,6 +76,23 @@ jobs:
         ref: ${{ steps.selftest.outputs.ref }}
         path: tests/selftest
 
+    # A PR here is tested merged into master, so test its matching selftest branch merged into
+    # selftest master as well. Otherwise it fails on every self-test change made since it branched.
+    - name: Merging SelfTests master into matching branch
+      if: github.event_name == 'pull_request' && steps.selftest.outputs.ref != '' && steps.selftest.outputs.ref != 'master'
+      shell: bash
+      working-directory: tests/selftest
+      env:
+        BRANCH: ${{ steps.selftest.outputs.ref }}
+      run: |
+        git fetch --quiet --no-tags --unshallow origin
+        git fetch --quiet --no-tags https://github.com/texttest/selftest.git master
+        if ! git -c user.name="TextTest CI" -c user.email=ci@localhost merge --no-edit FETCH_HEAD; then
+          echo "::error::Selftest branch '$BRANCH' does not merge cleanly with selftest master: merge master into it"
+          exit 1
+        fi
+        git log --oneline -1
+
     - name: Configuring Python
       if: matrix.build_env != 'msys'
       uses: actions/setup-python@v7

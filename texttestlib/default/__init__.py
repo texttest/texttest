@@ -95,7 +95,7 @@ class Config:
                 if useCatalogues:
                     self.addDefaultSwitch(group, "ignorecat", "Ignore catalogue file when isolating data", description="Treat test data identified by 'partial_copy_test_path' as if it were in 'copy_test_path', " +
                                           "i.e. copy everything without taking notice of the catalogue file. Useful when many things have changed with the files written by the test")
-                
+
                 db_pathnames = set()
                 for app in apps:
                     for pathName, dirName in app.getConfigValue("dbtext_database_path").items():
@@ -114,7 +114,7 @@ class Config:
                 self.addDefaultOption(group, "name", "Name this run")
                 group.addOption("vanilla", "Ignore configuration files", self.defaultVanillaValue(),
                                 possibleValues=["", "site", "personal", "all"])
-                self.addDefaultSwitch(group, "keeptmp", "Keep temporary write-directories")
+                group.addSwitch("keeptmp", "Keep temporary write-directories", self.keeptmpSwitchValue())
                 group.addSwitch("ignorefilters", "Ignore all run-dependent text filtering")
             elif group.name.startswith("Self-diagnostics"):
                 self.addDefaultSwitch(group, "x", "Enable self-diagnostics")
@@ -482,11 +482,11 @@ class Config:
 
     def usesCaptureMock(self, app):
         return "traffic" in app.defFileStems()
-    
+
     def captureMockHasClientServer(self, app):
         rcFile = os.path.join(app.getDirectory(), "capturemockrc." + app.name)
         return self.clientServerEnabled([ rcFile ]) if rcFile and os.path.isfile(rcFile) else False
-         
+
     def clientServerEnabled(self, rcFiles):
         # check for server_protocol being explicitly set
         parser = ConfigParser(strict=False)
@@ -780,17 +780,28 @@ class Config:
     def actualBatchMode(self):
         return self.batchMode() and not self.isReconnecting() and not self.runningScript() and not "coll" in self.optionMap
 
+    def keepFailedTemporaryDirectoriesOnly(self):
+        return (self.optionMap.get("keeptmp") or "").lower() in ("fail", "failed")
+
+    def keeptmpSwitchValue(self):
+        if self.keepFailedTemporaryDirectoriesOnly():
+            return 2
+        return self.optionIntValue("keeptmp")
+
     def keepTemporaryDirectories(self):
         if "keeptmp" in self.optionMap:
-            return self.optionMap.get("keeptmp") != "0"
+            return self.optionMap.get("keeptmp") != "0" and not self.keepFailedTemporaryDirectoriesOnly()
         else:
             return self.actualBatchMode()
 
     def hasKeeptmpFlag(self):
-        return "keeptmp" in self.optionMap and self.optionMap.get("keeptmp") != "0"
+        return "keeptmp" in self.optionMap and self.optionMap.get("keeptmp") != "0" and not self.keepFailedTemporaryDirectoriesOnly()
 
     def cleanPreviousTempDirs(self):
         return self.actualBatchMode() and "keeptmp" not in self.optionMap
+
+    def _hasUnsucceededTests(self, suite):
+        return any(not test.state.hasSucceeded() for test in suite.testCaseList())
 
     def cleanWriteDirectory(self, suite):
         if self.removePreviousThread and self.removePreviousThread.is_alive():
@@ -801,20 +812,42 @@ class Config:
             self._cleanLocalWriteDirectory(suite)
         if not self.keepTemporaryDirectories():
             self._cleanWriteDirectory(suite)
-            machine, tmpDir = self.getRemoteTmpDirectory(suite.app)
-            if tmpDir:
-                self.cleanRemoteDir(suite.app, machine, tmpDir)
+            if not (self.keepFailedTemporaryDirectoriesOnly() and self._hasUnsucceededTests(suite)):
+                machine, tmpDir = self.getRemoteTmpDirectory(suite.app)
+                if tmpDir:
+                    self.cleanRemoteDir(suite.app, machine, tmpDir)
 
     def cleanRemoteDir(self, app, machine, tmpDir):
         self.runCommandOn(app, machine, ["rm", "-rf", tmpDir])
 
+    def _removePassedDir(self, writeDir, rootDir):
+        if os.path.isdir(writeDir):
+            plugins.rmtree(writeDir)
+        parent = os.path.dirname(writeDir)
+        while parent and os.path.isdir(parent) and not plugins.samefile(parent, rootDir):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
     def _cleanWriteDirectory(self, suite):
         if os.path.isdir(suite.app.writeDirectory):
-            plugins.rmtree(suite.app.writeDirectory)
+            if self.keepFailedTemporaryDirectoriesOnly() and self._hasUnsucceededTests(suite):
+                for test in suite.testCaseList():
+                    if test.state.hasSucceeded():
+                        self._removePassedDir(test.getDirectory(temporary=1), suite.app.writeDirectory)
+            else:
+                plugins.rmtree(suite.app.writeDirectory)
 
     def _cleanLocalWriteDirectory(self, suite):
         if suite.app.localWriteDirectory != suite.app.writeDirectory and os.path.isdir(suite.app.localWriteDirectory):
-            plugins.rmtree(suite.app.localWriteDirectory)
+            if self.keepFailedTemporaryDirectoriesOnly() and self._hasUnsucceededTests(suite):
+                for test in suite.testCaseList():
+                    if test.state.hasSucceeded():
+                        self._removePassedDir(test.getDirectory(temporary=1, local=True), suite.app.localWriteDirectory)
+            else:
+                plugins.rmtree(suite.app.localWriteDirectory)
 
     def findRemotePreviousDirInfo(self, app):
         machine, tmpDir = self.getRemoteTmpDirectory(app)
@@ -918,7 +951,7 @@ class Config:
     def getStateSaver(self):
         if self.actualBatchMode():
             return batch.SaveState
-        elif self.keepTemporaryDirectories() or "rerun" in self.optionMap:
+        elif self.keepTemporaryDirectories() or self.keepFailedTemporaryDirectoriesOnly() or "rerun" in self.optionMap:
             return SaveState
 
     def getConfigEnvironment(self, test, allVars):
@@ -1319,6 +1352,8 @@ class Config:
         app.setConfigDefault("use_case_record_mode", "disabled",
                              "Mode for Use-case recording (GUI, console or disabled)")
         app.setConfigDefault("use_case_recorder", "", "Which Use-case recorder is being used")
+        app.setConfigDefault("use_case_script", "",
+                             "Name of test data file to replay as GUI test script, instead of a StoryText usecase file")
         app.setConfigDefault("virtual_display_machine", ["localhost"],
                              "(UNIX) List of machines to run virtual display server (Xvfb) on")
         app.setConfigDefault("virtual_display_count", 1,
@@ -1694,7 +1729,7 @@ class Config:
         app.addConfigEntry("builtin", self.getStdinName(namingScheme), "definition_file_stems")
         app.addConfigEntry("builtin", "knownbugs", "definition_file_stems")
         app.setConfigAlias("test_list_files_directory", "filter_file_directory")
-        
+
 
     def setApplicationDefaults(self, app):
         homeOS = app.getConfigValue("home_operating_system")
@@ -1725,6 +1760,11 @@ class Config:
             app.addConfigEntry("builtin", "options" + postfix, "definition_file_stems")
             app.addConfigEntry("regenerate", "usecase" + postfix, "definition_file_stems")
             app.addConfigEntry("builtin", self.getStdinName(namingScheme) + postfix, "definition_file_stems")
+        useCaseScript = app.getConfigValue("use_case_script")
+        if useCaseScript:
+            # Scripts are written by hand: no StoryText, and nothing to record
+            if not app.getConfigValue("use_case_recorder"):
+                app.setConfigDefault("use_case_recorder", "none")
         if app.getConfigValue("use_case_record_mode") == "GUI" and \
                 app.getConfigValue("use_case_recorder") in ["", "storytext"] and \
                 not any(("usecase" in k for k in app.getConfigValue("view_program"))):
@@ -1736,6 +1776,8 @@ class Config:
                 path = path.split(sep)[0]
             if path and path not in test_data_paths:
                 app.addConfigEntry("copy_test_path_merge", path)
+        if useCaseScript and useCaseScript not in test_data_paths:
+            app.addConfigEntry("copy_test_path", useCaseScript)
         return False
 
 

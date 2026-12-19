@@ -1,5 +1,3 @@
-#!/usr/bin/env python
-
 from . import plugins, testmodel
 import os
 import sys

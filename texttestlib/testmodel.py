@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 from . import plugins
 import os
 import sys

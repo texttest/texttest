@@ -1,6 +1,6 @@
-#!/usr/bin/env python
 # Majority credit to Sorin Sbarnea @ StackOverflow http://stackoverflow.com/questions/384076/how-can-i-make-the-python-logging-output-to-be-colored
 import logging
+import platform
 
 NORMAL = 0
 RED = 1
@@ -54,9 +54,6 @@ def add_coloring_to_emit_ansi(fn, desired):
 
         return fn(*args)
     return new
-
-
-import platform
 
 
 def enableOutputColor(color):

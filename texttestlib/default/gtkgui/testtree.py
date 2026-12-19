@@ -5,6 +5,7 @@ Code associated with the left-hand tree view for tests
 from gi.repository import Gtk, GObject, Pango
 from . import guiutils
 import logging
+from time import monotonic
 from texttestlib import plugins
 from collections import OrderedDict
 
@@ -20,6 +21,7 @@ class TestColumnGUI(guiutils.SubGUI):
         self.totalNofTestsShown = 0
         self.versionString = ""
         self.column = None
+        self.lastTitleUpdate = None
         self.dynamic = dynamic
         self.testSuiteSelection = False
         self.diag = logging.getLogger("Test Column GUI")
@@ -132,7 +134,13 @@ class TestColumnGUI(guiutils.SubGUI):
 
     def updateTitle(self, initial=False):
         if self.column:
+            # Keep the counters exact, but avoid a GTK update for every test
+            # during the initial load. AllRead always flushes the final title.
+            now = monotonic()
+            if initial and self.lastTitleUpdate is not None and now - self.lastTitleUpdate < 0.2:
+                return
             self.column.set_title(self.getTitle())
+            self.lastTitleUpdate = now
 
     def notifyTestTreeCounters(self, totalDelta, totalShownDelta, totalRowsDelta, initial=False):
         self.addedCount += totalDelta
@@ -145,7 +153,7 @@ class TestColumnGUI(guiutils.SubGUI):
     def notifyAllRead(self):
         if self.addedCount != self.totalNofTests:
             self.totalNofTests = self.addedCount
-            self.updateTitle()
+        self.updateTitle()
 
     def countTests(self, tests):
         if self.dynamic:
@@ -257,6 +265,13 @@ class TestTreeGUI(guiutils.ContainerGUI):
         self.longActionRunning = False
         self.recreateOnActionStop = False
         self.testSuitesWithResults = set()
+        self.lastInitialSuite = None
+        self.lastInitialSuiteIter = None
+        # Dynamic rows represent exactly one test. Keep an index of marked
+        # visible direct children, not of rows visible through the GTK filter.
+        self.registeredTests = set()
+        self.visibleChildren = {}
+        self.pendingVisibleChildren = {}
 
     def notifyDefaultVisibility(self, newValue):
         self.newTestsVisible = newValue
@@ -265,7 +280,12 @@ class TestTreeGUI(guiutils.ContainerGUI):
         parentIter = self.filteredModel.iter_parent(iter)
         return not parentIter or self.treeView.row_expanded(self.filteredModel.get_path(parentIter))
 
+    def clearInitialSuiteCache(self):
+        self.lastInitialSuite = None
+        self.lastInitialSuiteIter = None
+
     def notifyAllRead(self, *args):
+        self.clearInitialSuiteCache()
         if not self.dynamic:
             self.newTestsVisible = True
             self.model.foreach(self.makeRowVisible)
@@ -294,8 +314,10 @@ class TestTreeGUI(guiutils.ContainerGUI):
         iter = self.model.insert_before(parent, follower, row)
         storeIter = iter.copy()
         self.itermap.store(suite, storeIter)
-        path = self.model.get_path(iter)
+        if self.dynamic:
+            self.updateVisibleChild(suite, self.newTestsVisible)
         if self.newTestsVisible and parent is not None:
+            path = self.model.get_path(iter)
             filterPath = self.filteredModel.convert_child_path_to_path(path)
             self.treeView.expand_to_path(filterPath)
         return iter
@@ -552,9 +574,8 @@ class TestTreeGUI(guiutils.ContainerGUI):
 
     def notifyTestAppearance(self, test, detailText, colour1, colour2, approved):
         iter = self.itermap.getIterator(test)
-        self.model.set_value(iter, 1, colour1)
-        self.model.set_value(iter, 3, detailText)
-        self.model.set_value(iter, 4, colour2)
+        # Keep the appearance immediate, but emit a single row-changed signal.
+        self.model.set(iter, [1, 3, 4], [colour1, detailText, colour2])
         if test.classId() == "test-suite":  # Happens with Replace Text sometimes
             self.testSuitesWithResults.add(test)
         if approved:
@@ -610,14 +631,22 @@ class TestTreeGUI(guiutils.ContainerGUI):
                 self.sendSelectionNotification(actualSelection)
 
     def notifyAdd(self, test, initial):
+        if self.dynamic:
+            # A suite can already have an implicit row when its Add arrives.
+            # Its children have now been read (or it is a new, empty suite).
+            self.registeredTests.add(test)
         if test.classId() == "test-case":
             self.notify("TestTreeCounters", initial=initial, totalDelta=1,
                         totalShownDelta=self.getTotalShownDelta(), totalRowsDelta=self.getTotalRowsDelta(test))
         elif self.dynamic and test.isEmpty():
             return  # don't show empty suites in the dynamic GUI
 
-        self.diag.info("Adding test " + repr(test))
+        self.diag.info("Adding test %r", test)
         self.tryAddTest(test, initial)
+        if self.dynamic:
+            # Synchronise implicit suite rows, whose visibility can have changed
+            # before the explicit Add. Also handles repeated Add notifications.
+            self.updateVisibleChild(test, self.isMarkedVisible(test))
         if test.parent is None and not initial:
             # We've added a new suite, we should also select it as it's likely the user wants to add stuff under it
             # Also include the knock-on effects, i.e. selecting the test tab etc
@@ -652,16 +681,24 @@ class TestTreeGUI(guiutils.ContainerGUI):
             return 1  # we hide them temporarily for performance reasons, so can't do as above
 
     def tryAddTest(self, test, initial=False):
+        # Consecutive cases normally share a suite. Avoid repeated GTK reads
+        # for the same suite object, not merely the same path (extra versions
+        # may share a row and still need addAdditional()).
+        cacheSuite = initial and not self.dynamic and test.classId() == "test-suite"
+        if cacheSuite and test is self.lastInitialSuite:
+            return self.lastInitialSuiteIter
         iter = self.itermap.getIterator(test)
         if iter:
             self.addAdditional(iter, test)
-            return iter
-        suite = test.parent
-        suiteIter = None
-        if suite:
-            suiteIter = self.tryAddTest(suite, initial)
-        followIter = self.findFollowIter(suite, test, initial)
-        return self.addSuiteWithParent(test, suiteIter, followIter)
+        else:
+            suite = test.parent
+            suiteIter = self.tryAddTest(suite, initial) if suite else None
+            followIter = self.findFollowIter(suite, test, initial)
+            iter = self.addSuiteWithParent(test, suiteIter, followIter)
+        if cacheSuite:
+            self.lastInitialSuite = test
+            self.lastInitialSuiteIter = iter
+        return iter
 
     def findFollowIter(self, suite, test, initial):
         if not initial and suite:
@@ -676,6 +713,7 @@ class TestTreeGUI(guiutils.ContainerGUI):
             currTests.append(test)
 
     def notifyRemove(self, test):
+        self.clearInitialSuiteCache()
         delta = -test.size()
         iter = self.itermap.getIterator(test)
         allTests = self.model.get_value(iter, 2)
@@ -694,10 +732,16 @@ class TestTreeGUI(guiutils.ContainerGUI):
             self.selection.unselect_iter(filteredIter)
         self.selecting = False
         self.selectionChanged(direct=False)
+        if self.dynamic:
+            self.updateVisibleChild(test, False)
+            self.registeredTests.discard(test)
+            self.visibleChildren.pop(test, None)
+            self.pendingVisibleChildren.pop(test, None)
         self.model.remove(iter)
         self.itermap.remove(test)
 
     def notifyNameChange(self, test, origRelPath):
+        self.clearInitialSuiteCache()
         iter = self.itermap.updateIterator(test, origRelPath)
         oldName = self.model.get_value(iter, 0)
         if test.name != oldName:
@@ -781,6 +825,10 @@ class TestTreeGUI(guiutils.ContainerGUI):
             self.diag.info("No row visibility change : " + repr(test))
             return changed
         else:
+            if self.dynamic:
+                # Update before GTK emits row-changed. Column 2 may already
+                # be empty when hiding a row, so use the test identity here.
+                self.updateVisibleChild(test, newValue)
             return self.setVisibility(testIter, newValue)
 
     def setVisibility(self, iter, newValue):
@@ -791,5 +839,32 @@ class TestTreeGUI(guiutils.ContainerGUI):
         self.model.set_value(iter, 5, newValue)
         return True
 
+    def updateVisibleChild(self, test, visible):
+        parent = test.parent
+        if parent is None:
+            return
+        # Explicit Add follows insertion into parent.testcases. An implicit
+        # suite row may exist earlier, so keep its visibility separately.
+        registered = test in self.registeredTests
+        for index, active in ((self.visibleChildren, registered),
+                              (self.pendingVisibleChildren, not registered)):
+            if visible and active:
+                index.setdefault(parent, set()).add(test)
+            else:
+                children = index.get(parent)
+                if children is not None:
+                    children.discard(test)
+                    if not children:
+                        del index[parent]
+
     def hasVisibleChildren(self, suite):
+        if self.dynamic:
+            if self.visibleChildren.get(suite):
+                return True
+            # Only implicit visible rows require a membership check. Hidden
+            # rows and not-yet-created rows can never make the answer true.
+            pending = self.pendingVisibleChildren.get(suite)
+            if not pending:
+                return False
+            return any(test in suite.testcases for test in pending)
         return any((self.isMarkedVisible(test) for test in suite.testcases))

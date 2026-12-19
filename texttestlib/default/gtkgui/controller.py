@@ -85,7 +85,8 @@ class IdleHandlerManager:
 
     def enableHandler(self):
         if plugins.Observable.threadedNotificationHandler.idleHandler is None:
-            plugins.Observable.threadedNotificationHandler.enablePoll(GObject.idle_add, priority=self.getIdlePriority())
+            plugins.Observable.threadedNotificationHandler.enablePoll(
+                GObject.idle_add, priority=self.getIdlePriority(), batchSize=256, batchTime=0.01)
             self.diag.info("Adding idle handler")
 
     def disableHandler(self):
@@ -304,6 +305,8 @@ class GUIController(plugins.Responder, plugins.Observable):
         Gtk.main()
 
     def notifyExit(self):
+        self.progressBarGUI.cancelProgressUpdate()
+        self.progressMonitor.cancelStatusUpdate()
         Gtk.main_quit()
 
     def notifyLifecycleChange(self, test, state, changeDesc):

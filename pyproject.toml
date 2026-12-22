@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "TextTest"
 dynamic = ["version"]
 description = "A tool for text-based Approval Testing"
-readme = "README.txt"
-license = { file="LICENSE" }
+readme = "readme.txt"
+license = "LGPL-2.1-or-later"
+license-files = ["LICENSE.txt"]
 requires-python = ">=3.9"
 authors = [
     { name = "Geoff Bache", email = "geoff.bache@pobox.com" },
@@ -19,7 +20,6 @@ classifiers = [
     "Environment :: X11 Applications :: GTK",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: GNU Library or Lesser General Public License (LGPL)",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -45,10 +45,17 @@ texttest = "texttestlib:main"
 texttestc = "texttestlib:main"
 interpretcore = "texttestlib.interpretcore:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["texttestlib"]
+include = ["texttestlib*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+texttestlib = ["doc/*", "etc/*", "etc/.*", "images/*", "images/retro/*", "libexec/*", "log/*"]
+"texttestlib.default.batch" = ["testoverview_javascript/*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "texttestlib.texttest_version.version"}

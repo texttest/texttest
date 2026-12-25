@@ -977,12 +977,57 @@ def copyEnvironment(values={}, ignoreVars=[]):
     return values
 
 
-def getInterpreter(executable):
+def isWindowsAppsStub(path):
+    norm = path.replace("/", "\\").lower()
+    if "\\microsoft\\windowsapps\\" in norm:
+        try:
+            return os.path.getsize(path) == 0
+        except OSError:
+            return True
+    return False
+
+
+def findPythonOnPath(searchPath):
+    import shutil
+    for part in (searchPath or "").split(os.pathsep):
+        part = part.strip('"')
+        if not part:
+            continue
+        found = shutil.which("python.exe", path=part)
+        if found and not isWindowsAppsStub(found):
+            return found
+    return None
+
+
+def formatWindowsPythonPath(path):
+    if (" " in path or "'" in path) and "Program Files" not in path:
+        return '"' + path + '"'
+    return path
+
+
+def getWindowsPythonInterpreter(env=None):
+    foundOnPath = findPythonOnPath((os.environ if env is None else env).get("PATH", ""))
+    if env is None:
+        # Ends up in the configuration, where a local path would break remote machines
+        import shutil
+        firstOnPath = shutil.which("python.exe") or ""
+        isFirst = foundOnPath and os.path.normcase(firstOnPath) == os.path.normcase(foundOnPath)
+        return "python" if isFirst else "py -3"
+    # Windows looks up a bare "python" next to the running program first, and then in our own PATH.
+    # Only a full path finds the Python of a virtual environment, or of the PATH that is given here.
+    if foundOnPath:
+        return formatWindowsPythonPath(foundOnPath)
+    if not getattr(sys, "frozen", False) and "python" in os.path.basename(sys.executable or "").lower():
+        return formatWindowsPythonPath(sys.executable)
+    return "py -3"
+
+
+def getInterpreter(executable, env=None):
     if "." not in executable:
         return ""
 
     extension = executable.rsplit(".", 1)[-1]
-    cache = {"py": "py -3" if os.name == "nt" else "python",
+    cache = {"py": getWindowsPythonInterpreter(env) if os.name == "nt" else "python",
              "rb": "ruby",
              "jar": "java -jar"}
     return cache.get(extension, "")

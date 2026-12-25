@@ -162,7 +162,7 @@ class ModifyTraffic(plugins.ScriptWithArgs):
         trafficType = fullLine[2:5]
         args = [self.script, fullLine[6:]]
         if os.name == "nt":
-            interpreter = plugins.getInterpreter(self.script)
+            interpreter = plugins.getInterpreter(self.script, env=os.environ)
             if interpreter:
                 args = plugins.splitcmd(interpreter) + args
         if trafficType in self.trafficTypes:

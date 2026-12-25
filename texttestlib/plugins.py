@@ -993,28 +993,31 @@ def findPythonOnPath(searchPath):
         part = part.strip('"')
         if not part:
             continue
-        found = shutil.which("python", path=part)
+        found = shutil.which("python.exe", path=part)
         if found and not isWindowsAppsStub(found):
             return found
     return None
 
 
 def formatWindowsPythonPath(path):
-    if " " in path and "Program Files" not in path:
+    if (" " in path or "'" in path) and "Program Files" not in path:
         return '"' + path + '"'
     return path
 
 
 def getWindowsPythonInterpreter(env=None):
-    import shutil
-    searchPath = (env if env is not None else os.environ).get("PATH", "")
-    foundOnPath = findPythonOnPath(searchPath)
+    foundOnPath = findPythonOnPath((os.environ if env is None else env).get("PATH", ""))
+    if env is None:
+        # Ends up in the configuration, where a local path would break remote machines
+        import shutil
+        firstOnPath = shutil.which("python.exe") or ""
+        isFirst = foundOnPath and os.path.normcase(firstOnPath) == os.path.normcase(foundOnPath)
+        return "python" if isFirst else "py -3"
+    # Windows looks up a bare "python" next to the running program first, and then in our own PATH.
+    # Only a full path finds the Python of a virtual environment, or of the PATH that is given here.
     if foundOnPath:
-        firstWhich = shutil.which("python", path=searchPath)
-        if firstWhich and firstWhich.replace("/", "\\").lower() == foundOnPath.replace("/", "\\").lower():
-            return "python"
         return formatWindowsPythonPath(foundOnPath)
-    if not getattr(sys, "frozen", False) and sys.executable and "python" in os.path.basename(sys.executable).lower():
+    if not getattr(sys, "frozen", False) and "python" in os.path.basename(sys.executable or "").lower():
         return formatWindowsPythonPath(sys.executable)
     return "py -3"
 

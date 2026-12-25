@@ -360,6 +360,15 @@ class QueueSystemServer(BaseActionRunner):
     def reuseCanFail(self):
         return any((not qs.slavesOnRemoteSystem() for qs in list(self.queueSystems.values())))
 
+    def notifyContinue(self, *args):
+        BaseActionRunner.notifyContinue(self, *args)
+        # Slaves that finished during the pause got no new test and have exited.
+        # Wake up the submit thread if it only waits for reuse failures.
+        if self.reuseOnly and self.testsSubmitted < self.maxCapacity:
+            test = self.getTest(block=False, replaceTerminators=True)
+            if test:
+                self.reuseFailureQueue.put(test)
+
     def notifyAllComplete(self):
         BaseActionRunner.notifyAllComplete(self)
         self.cleanup(final=True)
@@ -654,6 +663,9 @@ class QueueSystemServer(BaseActionRunner):
                         killedTests.append((test, jobId))
         if wantStatus:
             self.waitForKill(killedTests)
+        if self.reuseOnly and self.testsSubmitted == 0:
+            # All slaves exited during a pause, so none of them will wake up the submit thread
+            self.submitTerminators()
 
     def waitForKill(self, killedTests):
         # Wait for a minute for the kill to take effect, otherwise give up

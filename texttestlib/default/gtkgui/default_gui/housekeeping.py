@@ -320,9 +320,10 @@ class ShowProcesses(guiplugins.ActionResultDialogGUI):
 
 class PauseTests(guiplugins.BasicActionGUI):
     def __init__(self, *args):
-        guiplugins.BasicActionGUI.__init__(self, *args)
+        # Needed by isActiveOnCurrent, which the base class constructor calls
         self.paused = False
         self.completed = False
+        guiplugins.BasicActionGUI.__init__(self, *args)
 
     def _getStockId(self):
         return "media-pause"
@@ -359,9 +360,10 @@ class PauseTests(guiplugins.BasicActionGUI):
 
 class ContinueTests(guiplugins.BasicActionGUI):
     def __init__(self, *args):
-        guiplugins.BasicActionGUI.__init__(self, *args)
+        # Needed by isActiveOnCurrent, which the base class constructor calls
         self.paused = False
         self.completed = False
+        guiplugins.BasicActionGUI.__init__(self, *args)
 
     def _getStockId(self):
         return "media-play"

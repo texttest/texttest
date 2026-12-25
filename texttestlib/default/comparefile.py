@@ -16,6 +16,11 @@ class FileComparison:
     SAME = 0
     DIFFERENT = 1
     APPROVED = 2
+    # Defaults for image comparison. Only set on the instance when used, because
+    # the pickled form is compared in tests and older pickles don't have them.
+    floatTolerance = 0.0
+    relFloatTolerance = 0.0
+    imageDiffSummary = None
 
     def __init__(self, test, stem, standardFile, tmpFile, testInProgress=False, **kw):
         self.stdFile = standardFile
@@ -36,9 +41,12 @@ class FileComparison:
         # chosen to use a manually created list instead.
         self.binaryFile = test.configValueMatches("binary_file", stemForConfig)
         self.configuredEncoding = test.getCompositeConfigValue("file_encoding", stemForConfig) or "locale"
-        self.floatTolerance = test.getCompositeConfigValue("floating_point_tolerance", stemForConfig) or 0.0
-        self.relFloatTolerance = test.getCompositeConfigValue("relative_float_tolerance", stemForConfig) or 0.0
-        self.imageDiffSummary = None
+        floatTolerance = test.getCompositeConfigValue("floating_point_tolerance", stemForConfig)
+        if floatTolerance:
+            self.floatTolerance = floatTolerance
+        relFloatTolerance = test.getCompositeConfigValue("relative_float_tolerance", stemForConfig)
+        if relFloatTolerance:
+            self.relFloatTolerance = relFloatTolerance
         self.previewGenerator = plugins.PreviewGenerator(maxWidth, maxLength)
         self.textDiffTool = test.getConfigValue("text_diff_program")
         self.textDiffToolMaxSize = plugins.parseBytes(test.getCompositeConfigValue("max_file_size", self.textDiffTool))
@@ -255,7 +263,8 @@ class FileComparison:
             self.tmpCmpFile = tmpCmpFileName
 
     def updateDifferenceCache(self, valueForEqual):
-        self.imageDiffSummary = None
+        if self.imageDiffSummary:
+            self.imageDiffSummary = None
         if self.stdCmpFile and self.tmpCmpFile:
             if filecmp.cmp(self.stdCmpFile, self.tmpCmpFile, 0):
                 if self.differenceCache != self.APPROVED:
@@ -264,8 +273,8 @@ class FileComparison:
                 same, summary = compareImages(
                     self.stdCmpFile,
                     self.tmpCmpFile,
-                    getattr(self, "floatTolerance", 0.0),
-                    getattr(self, "relFloatTolerance", 0.0),
+                    self.floatTolerance,
+                    self.relFloatTolerance,
                 )
                 if same:
                     if self.differenceCache != self.APPROVED:
@@ -325,7 +334,7 @@ class FileComparison:
             if isImageFile(self.stdCmpFile):
                 return describeImageFile(self.stdCmpFile, "Missing")
             return self.getPreview(self.stdCmpFile)
-        elif getattr(self, "imageDiffSummary", None):
+        elif self.imageDiffSummary:
             return self.imageDiffSummary
 
         try:

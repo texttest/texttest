@@ -2172,6 +2172,8 @@ class OptionFinder(plugins.OptionFinder):
         plugins.OptionFinder.__init__(self, sys.argv[1:])
         self.setPathFromOptionsOrEnv("TEXTTEST_HOME", ".", "d")  # Alias for TEXTTEST_PATH
         textTestPath = self.getPathFromOptionsOrEnv("TEXTTEST_PATH", "$TEXTTEST_HOME")  # Root directories of the test suite
+        if "d" in self:  # -d takes priority over TEXTTEST_PATH as well
+            textTestPath = os.environ["TEXTTEST_HOME"]
         self.rootDirectories = textTestPath.split(os.pathsep)
         self.setPathFromOptionsOrEnv("STORYTEXT_HOME", "$TEXTTEST_HOME/storytext") # Location to store shortcuts from the GUI
         self.setPathFromOptionsOrEnv("TEXTTEST_PERSONAL_CONFIG", "~/.texttest")  # Location of personal configuration

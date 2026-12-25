@@ -852,7 +852,11 @@ class ImportFiles(guiplugins.ActionDialogGUI):
             version = self.optionGroup.getOptionValue("v")
             sourcePath = self.getDefaultSourcePath(newStem, version)
             self.optionGroup.setValue("src", sourcePath)
-            self.updateAppendAppName(self.shouldAppendAppName(newStem))
+            appendAppName = self.shouldAppendAppName(newStem)
+            if appendAppName != self.appendAppName:
+                self.updateAppendAppName(appendAppName)
+        else:
+            self.appendAppName = self.shouldAppendAppName(newStem)
 
     def actionChanged(self, *args):
         if self.fileChooser:
@@ -932,7 +936,7 @@ class ImportFiles(guiplugins.ActionDialogGUI):
             return True
         if stem == "testcustomize.py":
             return False
-        if stem in self.getDefinitionFiles():
+        if stem in self.getDefinitionFiles() and self.creationDir == self.currTestSelection[0].getDirectory():
             return True
         if stem in self.currTestSelection[0].getDataFileNames():
             return False
@@ -949,6 +953,8 @@ class ImportFiles(guiplugins.ActionDialogGUI):
             return defFiles + [d for d in dataFiles if d not in defFiles]
         elif fileType == "data":
             dataFiles = self.currTestSelection[0].getDataFileNames()
+            if self.creationDir != self.currTestSelection[0].getDirectory():
+                return dataFiles  # definition files are only read from the test directory itself
             defFiles = self.getDefinitionFiles()
             return dataFiles + [d for d in defFiles if d not in dataFiles]
         elif fileType == "approved":

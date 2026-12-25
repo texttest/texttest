@@ -91,7 +91,6 @@ def extractTest(test, targetDir, platformName=None):
     plugins.ensureDirectoryExists(targetDir)
     platformName = platformName or os.name
 
-    test.readEnvironment(test.app.getConfigEnvironment(test))
     preparer = _StandaloneDirectoryPreparer(targetDir)
     preparer.collateAllPaths(test, remoteCopy=None)
 

@@ -610,7 +610,10 @@ class PaneGUI(guiutils.ContainerGUI):
         self.initialMaxSize = self.paned.get_property("max-position")
         self.paned.child_set_property(self.paned.get_child1(), "shrink", self.shrink)
         self.paned.child_set_property(self.paned.get_child2(), "shrink", self.shrink)
-        self.position = int(self.initialMaxSize * self.getSeparatorPositionFromConfig())
+        if self.initialMaxSize > 0:
+            # The maximum position leaves out the minimum width of the other pane
+            size = self.paned.get_allocated_width() if self.horizontal else self.paned.get_allocated_height()
+            self.position = int(size * self.getSeparatorPositionFromConfig())
 
         self.paned.set_position(self.position)
         # Only want to do this once, when we're visible...

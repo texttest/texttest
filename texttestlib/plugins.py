@@ -582,6 +582,9 @@ class ThreadedNotificationHandler:
         with self.mutex:
             self.active = True
             self.idleHandler = lambda : idleHandleMethod(self.pollQueue, **kwargs)
+            # Events may have been queued while polling was disabled
+            if self.source is None and not self.workQueue.empty():
+                self.source = self.idleHandler()
 
     def disablePoll(self, idleHandleRemover):
         with self.mutex:

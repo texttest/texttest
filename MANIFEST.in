@@ -1,3 +1,4 @@
 include readme.txt
 recursive-include bin *
 recursive-include texttestlib *
+global-exclude *.py[co]
